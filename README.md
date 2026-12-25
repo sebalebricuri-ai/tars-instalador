@@ -1,5 +1,3 @@
 # TARS
 
-Instalador privado de TARS para Android.
-
-Para instalarlo, abre [TARS.apk](TARS.apk) y toca el botón de descarga.
+Instalador de TARS para Android. Descarga TARS.apk y ábrelo en el teléfono.
