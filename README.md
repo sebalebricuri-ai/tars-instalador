@@ -1,3 +1,3 @@
-# TARS
+# Leo
 
-Instalador de TARS para Android. Descarga TARS.apk y ábrelo en el teléfono.
+Instalador de Leo para Android. Descarga TARS.apk y ábrelo en el teléfono.
