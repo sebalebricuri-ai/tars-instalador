@@ -53,13 +53,13 @@ async function register(request, env) {
 }
 
 async function status(request, env) {
-  const user = await byToken(env, request.headers.get('x-api-key'))
+  const user = await byToken(env, pass(request))
   if (!user) return fail(401, 'authentication_error', 'No te conozco')
   return json({ estado: user.status, nombre: user.name, topeCentavos: user.capCents, gastoMes: user.spend[month()] || 0 })
 }
 
 async function ask(request, env) {
-  const user = await byToken(env, request.headers.get('x-api-key'))
+  const user = await byToken(env, pass(request))
   if (!user) return fail(401, 'authentication_error', 'No te conozco')
   if (user.status !== 'autorizado') return fail(403, 'permission_error', 'sin autorizar')
   if ((user.spend[month()] || 0) >= user.capCents * 10000) return fail(403, 'permission_error', 'tope')
@@ -152,3 +152,4 @@ async function load(){let all;try{all=await api('personas')}catch(e){return}app.
 }
 pass?load():login();setInterval(()=>{if(pass&&document.visibilityState==='visible')load()},30000);
 </script></html>`
+function pass(request) { return request.headers.get('x-api-key') || (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '') }
