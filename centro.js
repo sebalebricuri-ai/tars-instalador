@@ -1,10 +1,13 @@
 // Centro de TARS: aquí vive la clave de Claude. Los celulares se registran solos, el administrador autoriza,
 // y cada pregunta pasa por aquí para comprobar el permiso y sumar el gasto de esa persona.
 // Necesita: un almacén KV enlazado como TARS, y los secretos CLAUDE_KEY y ADMIN_PASSWORD.
+// Para «dile a Claude que…»: los secretos CLAUDE_TASK_URL (la dirección para disparar la tarea) y CLAUDE_TASK_TOKEN (su ficha).
 
 const MODELS = { 'claude-haiku-5-5': [0.10, 0.50, 0.01], 'claude-opus-5-6': [4, 20, 0.20] } // dólares por millón: entrada, salida, caché leída
 const MAX_PENDING = 20
 const DEFAULT_CAP_CENTS = 500 // tope por persona al mes
+const MAX_ERRANDS = 30 // encargos a Claude por persona al día
+const TASK_URL = /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/trig_[A-Za-z0-9_-]+\/fire$/
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
 const fail = (status, type, message) => json({ type: 'error', error: { type, message } }, status)
@@ -84,11 +87,33 @@ async function ask(request, env) {
   return new Response(answer, { status: reply.status, headers: { 'content-type': 'application/json' } })
 }
 
+// «Leo, dile a Claude que…»: dispara la tarea de Claude del administrador con lo que dictó. Solo quien él marcó.
+async function errand(request, env) {
+  const user = await byToken(env, pass(request))
+  if (!user) return fail(401, 'authentication_error', 'No te conozco')
+  if (user.status !== 'autorizado' || !user.errands) return fail(403, 'permission_error', 'sin permiso')
+  if (!env.CLAUDE_TASK_TOKEN || !TASK_URL.test(env.CLAUDE_TASK_URL || '')) return fail(503, 'api_error', 'sin tarea')
+  const body = await request.json().catch(() => ({}))
+  const text = String(body.texto || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, ' ').trim().slice(0, 4000)
+  if (text.length < 4) return fail(400, 'invalid_request_error', 'Falta el encargo')
+  const day = new Date().toISOString().slice(0, 10)
+  const count = (user.errandDay || {})[day] || 0
+  if (count >= MAX_ERRANDS) return fail(429, 'rate_limit_error', 'Demasiados encargos hoy')
+  // Se cuenta antes de mandar: si dos llegan juntos, ninguno pasa sin contar.
+  user.errandDay = { [day]: count + 1 }
+  await env.TARS.put('u:' + user.id, JSON.stringify(user))
+  const reply = await fetch(env.CLAUDE_TASK_URL, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.CLAUDE_TASK_TOKEN, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ text: 'Encargo de ' + user.name + ', dictado por voz a su asistente Leo. Puede traer palabras mal oídas:\n' + text }) })
+  if (!reply.ok) return fail(502, 'api_error', 'Claude no lo recibió')
+  const made = await reply.json().catch(() => ({}))
+  return json({ ok: true, sesion: String(made.claude_code_session_url || '') })
+}
+
 async function admin(request, env, path) {
   if (!env.ADMIN_PASSWORD || !(await same(request.headers.get('x-admin') || '', env.ADMIN_PASSWORD))) return fail(401, 'authentication_error', 'Contraseña incorrecta')
   if (path === '/admin/api/personas' && request.method === 'GET') {
     const all = await users(env)
-    return json(all.sort((a, b) => b.created - a.created).map((u) => ({ id: u.id, nombre: u.name, estado: u.status, topeCentavos: u.capCents, gastoMes: (u.spend || {})[month()] || 0, creado: u.created, ultimo: u.last || 0 })))
+    return json(all.sort((a, b) => b.created - a.created).map((u) => ({ id: u.id, nombre: u.name, estado: u.status, topeCentavos: u.capCents, gastoMes: (u.spend || {})[month()] || 0, encargos: !!u.errands, creado: u.created, ultimo: u.last || 0 })))
   }
   const match = path.match(/^\/admin\/api\/personas\/([0-9a-f]{16})$/)
   if (match && request.method === 'POST') {
@@ -101,7 +126,8 @@ async function admin(request, env, path) {
       return json({ ok: true })
     }
     if (body.accion === 'autorizar') user.status = 'autorizado'
-    if (body.accion === 'quitar') user.status = 'sin acceso'
+    if (body.accion === 'quitar') { user.status = 'sin acceso'; user.errands = false }
+    if (body.accion === 'encargos') user.errands = body.si === true && user.status === 'autorizado'
     if (Number.isInteger(body.topeCentavos)) user.capCents = Math.min(Math.max(body.topeCentavos, 0), 10000)
     await env.TARS.put('u:' + user.id, JSON.stringify(user))
     return json({ ok: true })
@@ -116,6 +142,7 @@ export default {
       if (path === '/registro' && request.method === 'POST') return await register(request, env)
       if (path === '/estado' && request.method === 'GET') return await status(request, env)
       if (path === '/v1/messages' && request.method === 'POST') return await ask(request, env)
+      if (path === '/encargo' && request.method === 'POST') return await errand(request, env)
       if (path === '/admin' && request.method === 'GET') return new Response(PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'", 'x-frame-options': 'DENY' } })
       if (path.startsWith('/admin/api/')) return await admin(request, env, path)
       return fail(404, 'not_found_error', 'No existe')
@@ -147,6 +174,7 @@ async function load(){let all;try{all=await api('personas')}catch(e){return}app.
    c.append(el('div','d',state==='pendiente'?'Pidió acceso el '+new Date(u.creado).toLocaleString('es'):'Este mes: '+money(u.gastoMes)+' de un tope de '+money(u.topeCentavos*1e4)));
    if(state!=='autorizado')c.append(btn('Autorizar',true,()=>act(u.id,{accion:'autorizar'})));
    if(state==='autorizado'){c.append(btn('Quitar acceso',false,()=>act(u.id,{accion:'quitar'})));c.append(btn('Cambiar tope',false,()=>{const v=prompt('Tope al mes para '+u.nombre+', en dólares',(u.topeCentavos/100).toString());const n=Math.round(parseFloat(v)*100);if(Number.isFinite(n))act(u.id,{topeCentavos:n})}))}
+   if(state==='autorizado')c.append(btn(u.encargos?'Quitar encargos a Claude':'Dejar que le encargue a Claude',false,()=>{if(u.encargos||confirm('¿'+u.nombre+' podrá pedirle trabajos a tu Claude desde su Leo?'))act(u.id,{accion:'encargos',si:!u.encargos})}));
    if(state!=='autorizado')c.append(btn('Borrar',false,()=>{if(confirm('¿Borrar a '+u.nombre+'?'))act(u.id,{accion:'borrar'})}));
    app.append(c)}}
 }
